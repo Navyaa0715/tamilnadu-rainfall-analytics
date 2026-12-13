@@ -1,0 +1,70 @@
+{
+    "model": "Dynamic Bayesian Network - Binary Rainfall Occurrence",
+    "target_classes": {
+        "0": "No Rain",
+        "1": "Rain (Light + Moderate-to-Heavy combined)"
+    },
+    "library": "pgmpy",
+    "training_period_end": "2017-06-30",
+    "validation_period_end": "2021-03-30",
+    "test_period_start": "2021-03-31",
+    "training_observations": 1111686,
+    "validation_observations": 238206,
+    "test_observations": 238380,
+    "dbn_test_metrics": {
+        "accuracy": 0.7478102189781022,
+        "balanced_accuracy": 0.7021347045069813,
+        "macro_precision": 0.71781331556444,
+        "macro_f1": 0.7081170244695958,
+        "confusion_matrix": [
+            [
+                133085,
+                24857
+            ],
+            [
+                35260,
+                45178
+            ]
+        ],
+        "class_precision": {
+            "No Rain": 0.7905491698595147,
+            "Rain": 0.6450774612693653
+        },
+        "class_recall": {
+            "No Rain": 0.8426194425801876,
+            "Rain": 0.5616499664337751
+        },
+        "class_f1": {
+            "No Rain": 0.8157542286392041,
+            "Rain": 0.6004798202999874
+        }
+    },
+    "majority_baseline_metrics": {
+        "accuracy": 0.6625639734877087,
+        "balanced_accuracy": 0.5,
+        "macro_precision": 0.33128198674385434,
+        "macro_f1": 0.39851938575198953,
+        "confusion_matrix": [
+            [
+                157942,
+                0
+            ],
+            [
+                80438,
+                0
+            ]
+        ],
+        "class_precision": {
+            "No Rain": 0.6625639734877087,
+            "Rain": 0.0
+        },
+        "class_recall": {
+            "No Rain": 1.0,
+            "Rain": 0.0
+        },
+        "class_f1": {
+            "No Rain": 0.7970387715039791,
+            "Rain": 0.0
+        }
+    }
+}
