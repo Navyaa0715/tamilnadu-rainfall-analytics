@@ -154,14 +154,31 @@ def find_existing(paths):
 
 
 def grid_coordinates(grid):
+    """Parse GRID IDs, accepting either LAT_LON or LON_LAT ordering.
+
+    Tamil Nadu's approximate extent is used only as a plausibility check;
+    it is not treated as an official administrative boundary.
+    """
     try:
-        lat_text, lon_text = str(grid).split("_", 1)
-        lat, lon = float(lat_text), float(lon_text)
-        if -90 <= lat <= 90 and -180 <= lon <= 180:
-            return lat, lon
-    except Exception:
-        pass
-    return np.nan, np.nan
+        first_text, second_text = str(grid).strip().split("_", 1)
+        first, second = float(first_text), float(second_text)
+
+        # Standard dataset convention: latitude_longitude.
+        lat, lon = first, second
+
+        # Detect the common reversed convention: longitude_latitude.
+        if (76.0 <= first <= 81.0) and (7.0 <= second <= 14.5):
+            lat, lon = second, first
+
+        if not (-90 <= lat <= 90 and -180 <= lon <= 180):
+            return np.nan, np.nan
+
+        # Reject coordinates clearly outside the Tamil Nadu study region.
+        if not (7.0 <= lat <= 14.5 and 75.0 <= lon <= 82.0):
+            return np.nan, np.nan
+        return lat, lon
+    except (TypeError, ValueError):
+        return np.nan, np.nan
 
 
 def season_for_month(month):
@@ -175,69 +192,131 @@ def season_for_month(month):
 
 
 def nearest_grid(latitude, longitude, coordinate_frame):
-    # Equirectangular distance is sufficient for choosing the nearest grid
-    # within the compact geographic extent of Tamil Nadu.
-    lat_scale = np.cos(np.radians(latitude))
-    dlat = coordinate_frame["LATITUDE"].to_numpy() - latitude
-    dlon = (coordinate_frame["LONGITUDE"].to_numpy() - longitude) * lat_scale
-    distances = np.sqrt(dlat ** 2 + dlon ** 2)
-    return str(coordinate_frame.iloc[int(np.argmin(distances))]["GRID"])
+    """Return the closest available grid using great-circle distance."""
+    if coordinate_frame.empty:
+        raise ValueError("No valid Tamil Nadu rainfall-grid coordinates were found.")
+    lat1 = np.radians(float(latitude))
+    lon1 = np.radians(float(longitude))
+    lat2 = np.radians(coordinate_frame["LATITUDE"].to_numpy(dtype=float))
+    lon2 = np.radians(coordinate_frame["LONGITUDE"].to_numpy(dtype=float))
+    dlat = lat2 - lat1
+    dlon = lon2 - lon1
+    a = np.sin(dlat / 2.0) ** 2 + np.cos(lat1) * np.cos(lat2) * np.sin(dlon / 2.0) ** 2
+    distances_km = 6371.0088 * 2.0 * np.arcsin(np.sqrt(np.clip(a, 0.0, 1.0)))
+    return str(coordinate_frame.iloc[int(np.argmin(distances_km))]["GRID"])
 
 
-@st.cache_data(show_spinner="Loading prepared DBN sequences...")
+@st.cache_resource(show_spinner="Loading prepared DBN sequences...")
 def load_sequences(path_text):
-    frame = pd.read_csv(path_text)
-    required = {
+    # Keep only the seven source columns used by the application.
+    # Categorical and small numeric dtypes substantially reduce RAM usage.
+    required = [
         "DATE", "GRID", "CURRENT_RAIN_CATEGORY", "RECENT_TREND",
         "SEASON", "NEXT_SEASON", "NEXT_RAIN_CATEGORY"
-    }
-    missing = required.difference(frame.columns)
+    ]
+    available_columns = pd.read_csv(path_text, nrows=0).columns
+    missing = set(required).difference(available_columns)
     if missing:
-        raise ValueError(f"dbn_sequences.csv.gz is missing columns: {sorted(missing)}")
-    frame["DATE"] = pd.to_datetime(frame["DATE"], errors="coerce")
-    frame = frame.dropna(subset=["DATE"]).copy()
-    for col in ["CURRENT_RAIN_CATEGORY", "NEXT_RAIN_CATEGORY"]:
-        frame[col] = pd.to_numeric(frame[col], errors="coerce")
-    frame = frame.dropna(subset=["CURRENT_RAIN_CATEGORY", "NEXT_RAIN_CATEGORY"])
-    frame["RAIN_0"] = (frame["CURRENT_RAIN_CATEGORY"].astype(int) > 0).astype(int)
-    frame["RAIN_1"] = (frame["NEXT_RAIN_CATEGORY"].astype(int) > 0).astype(int)
-    frame["TREND_0"] = frame["RECENT_TREND"].map(TREND_ENCODING)
-    frame["SEASON_0"] = frame["SEASON"].map(SEASON_ENCODING)
-    frame["SEASON_1"] = frame["NEXT_SEASON"].map(SEASON_ENCODING)
-    frame = frame.dropna(subset=["TREND_0", "SEASON_0", "SEASON_1"]).copy()
-    frame[["TREND_0", "SEASON_0", "SEASON_1"]] = frame[
-        ["TREND_0", "SEASON_0", "SEASON_1"]
-    ].astype(int)
-    return frame.sort_values(["DATE", "GRID"]).reset_index(drop=True)
+        raise ValueError(
+            f"dbn_sequences.csv.gz is missing columns: {sorted(missing)}"
+        )
+    frame = pd.read_csv(
+        path_text,
+        usecols=required,
+        parse_dates=["DATE"],
+        dtype={
+            "GRID": "category",
+            "CURRENT_RAIN_CATEGORY": "float32",
+            "RECENT_TREND": "category",
+            "SEASON": "category",
+            "NEXT_SEASON": "category",
+            "NEXT_RAIN_CATEGORY": "float32",
+        },
+        low_memory=False,
+    )
+    frame = frame.dropna(
+        subset=["DATE", "CURRENT_RAIN_CATEGORY", "NEXT_RAIN_CATEGORY"]
+    )
+    frame["RAIN_0"] = (frame["CURRENT_RAIN_CATEGORY"] > 0).astype("int8")
+    frame["RAIN_1"] = (frame["NEXT_RAIN_CATEGORY"] > 0).astype("int8")
+    frame["TREND_0"] = pd.to_numeric(
+        frame["RECENT_TREND"].map(TREND_ENCODING), errors="coerce"
+    )
+    frame["SEASON_0"] = pd.to_numeric(
+        frame["SEASON"].map(SEASON_ENCODING), errors="coerce"
+    )
+    frame["SEASON_1"] = pd.to_numeric(
+        frame["NEXT_SEASON"].map(SEASON_ENCODING), errors="coerce"
+    )
+    frame = frame.dropna(subset=["TREND_0", "SEASON_0", "SEASON_1"])
+    for column in ["TREND_0", "SEASON_0", "SEASON_1"]:
+        frame[column] = frame[column].astype("int8")
+
+    # Do not sort the full 1.2M-row table at startup. Individual grid
+    # selections are sorted only when a date-ordered view is required.
+    return frame
 
 
-@st.cache_data(show_spinner="Loading historical rainfall measurements...")
+@st.cache_resource(show_spinner="Loading historical rainfall measurements...")
 def load_amount_data(path_text):
-    frame = pd.read_csv(path_text)
-    if "DATE" not in frame.columns:
+    # Inspect only the header first, then read only the columns we need.
+    header = pd.read_csv(path_text, nrows=0)
+    lower_lookup = {str(c).strip().lower(): c for c in header.columns}
+    if "DATE" not in header.columns:
         raise ValueError("Rainfall dataset must contain a DATE column.")
-    frame["DATE"] = pd.to_datetime(frame["DATE"], errors="coerce")
-    frame = frame.dropna(subset=["DATE"])
-    lower_lookup = {str(c).strip().lower(): c for c in frame.columns}
+
     grid_col = lower_lookup.get("grid")
     amount_col = next(
         (lower_lookup[k] for k in ["rainfall_mm", "rainfall", "rainfall (mm)", "value"] if k in lower_lookup),
         None,
     )
+
     if grid_col and amount_col:
-        out = frame[["DATE", grid_col, amount_col]].copy()
-        out.columns = ["DATE", "GRID", "RAINFALL_MM"]
-        out["RAINFALL_MM"] = pd.to_numeric(out["RAINFALL_MM"], errors="coerce")
-        return out.dropna(subset=["RAINFALL_MM"])
-    grid_cols = [c for c in frame.columns if c != "DATE"]
+        out = pd.read_csv(
+            path_text,
+            usecols=["DATE", grid_col, amount_col],
+            parse_dates=["DATE"],
+            dtype={grid_col: "category", amount_col: "float32"},
+            low_memory=False,
+        )
+        out = out.rename(
+            columns={grid_col: "GRID", amount_col: "RAINFALL_MM"}
+        )
+        out = out.dropna(subset=["DATE", "RAINFALL_MM"])
+        return out
+
+    # Wide-format fallback: read rainfall columns as float32 before melting.
+    grid_cols = [c for c in header.columns if c != "DATE"]
     if not grid_cols:
         raise ValueError("No rainfall grid columns found.")
-    long = frame.melt(
+    wide = pd.read_csv(
+        path_text,
+        parse_dates=["DATE"],
+        dtype={column: "float32" for column in grid_cols},
+        low_memory=False,
+    )
+    wide = wide.dropna(subset=["DATE"])
+    long = wide.melt(
         id_vars="DATE", value_vars=grid_cols,
         var_name="GRID", value_name="RAINFALL_MM"
     )
-    long["RAINFALL_MM"] = pd.to_numeric(long["RAINFALL_MM"], errors="coerce")
-    return long.dropna(subset=["RAINFALL_MM"])
+    del wide
+    long["GRID"] = long["GRID"].astype("category")
+    long["RAINFALL_MM"] = pd.to_numeric(
+        long["RAINFALL_MM"], errors="coerce"
+    ).astype("float32")
+    long = long.dropna(subset=["RAINFALL_MM"])
+    return long
+
+
+def get_amount_data():
+    """Load the optional rainfall-amount table only on pages that need it."""
+    if amount_path is None:
+        return None, None
+    try:
+        return load_amount_data(str(amount_path)), None
+    except Exception as exc:
+        return None, str(exc)
 
 
 @st.cache_resource(show_spinner="Loading trained DBN model...")
@@ -314,13 +393,8 @@ if METRICS_FILE.exists():
         metrics = {}
 
 amount_path = find_existing(PREPARED_CANDIDATES) or find_existing(RAW_CANDIDATES)
-amount_data = None
-amount_error = None
-if amount_path:
-    try:
-        amount_data = load_amount_data(str(amount_path))
-    except Exception as exc:
-        amount_error = str(exc)
+# The optional rainfall-amount dataset is loaded lazily inside the pages
+# that use it, rather than being loaded for every visitor at app startup.
 
 all_grids = sorted(sequences["GRID"].astype(str).unique().tolist())
 coords = pd.DataFrame({"GRID": all_grids})
@@ -328,6 +402,9 @@ coords[["LATITUDE", "LONGITUDE"]] = coords["GRID"].apply(
     lambda value: pd.Series(grid_coordinates(value))
 )
 coords = coords.dropna(subset=["LATITUDE", "LONGITUDE"]).reset_index(drop=True)
+if coords.empty:
+    st.error("No valid Tamil Nadu rainfall-grid coordinates could be parsed from GRID IDs. Check the GRID identifier format in dbn_sequences.csv.gz.")
+    st.stop()
 
 # ----------------------------- Sidebar -----------------------------
 with st.sidebar:
@@ -375,13 +452,13 @@ if page == "Overview":
     with left:
         section("Rainfall occurrence through time",
                 "Annual share of grid-day sequences with rainfall greater than 0 mm.")
-        annual = sequences.assign(YEAR=sequences["DATE"].dt.year).groupby("YEAR")["RAIN_1"].mean().mul(100)
+        annual = sequences.groupby(sequences["DATE"].dt.year)["RAIN_1"].mean().mul(100)
         fig = px.line(annual, markers=True,
                       labels={"value": "Rain observations (%)", "YEAR": "Year"})
         fig.update_traces(line_color="#0b8f8c", marker_color="#0b8f8c")
         fig.update_layout(height=330, margin=dict(l=10, r=10, t=20, b=10),
                           paper_bgcolor="rgba(0,0,0,0)", plot_bgcolor="white")
-        st.plotly_chart(fig, use_container_width=True)
+        st.plotly_chart(fig, width="stretch")
     with right:
         section("Rain / no-rain distribution",
                 "The two target classes used by the current DBN.")
@@ -391,7 +468,7 @@ if page == "Overview":
                      color_discrete_map={"No Rain": "#9aaabd", "Rain": "#0b9a91"})
         fig.update_layout(height=330, margin=dict(l=5, r=5, t=20, b=10),
                           paper_bgcolor="rgba(0,0,0,0)", legend_title_text="")
-        st.plotly_chart(fig, use_container_width=True)
+        st.plotly_chart(fig, width="stretch")
 
     section("Explore the platform")
     cols = st.columns(3)
@@ -404,7 +481,7 @@ if page == "Overview":
         with col:
             st.markdown(f"**{heading}**")
             st.write(copy)
-    if amount_data is None:
+    if amount_path is None:
         st.info("Rainfall-amount charts are unavailable because rainfall_data.csv / rainfall_prepared.csv was not found. Occurrence analytics and DBN inference can still run from dbn_sequences.csv.gz.")
 
 # ----------------------------- Prediction -----------------------------
@@ -516,7 +593,7 @@ elif page == "Rainfall Prediction":
     fig.update_layout(height=230, showlegend=False, margin=dict(l=5, r=10, t=15, b=10),
                       paper_bgcolor="rgba(0,0,0,0)", plot_bgcolor="white",
                       xaxis_range=[0, 100])
-    st.plotly_chart(fig, use_container_width=True)
+    st.plotly_chart(fig, width="stretch")
 
     if mode == "Test-period evaluation sample":
         st.markdown("**Recorded outcome comparison**")
@@ -538,48 +615,69 @@ elif page == "Rainfall Prediction":
                 selected_row["RECENT_TREND"],
                 selected_row["SEASON"],
             ],
-        }), use_container_width=True, hide_index=True)
+        }), width="stretch", hide_index=True)
 
 # ----------------------------- Interactive map -----------------------------
 elif page == "Interactive Grid Map":
     section("Tamil Nadu rainfall grid map",
-            "A geographic basemap provides familiar place labels. Each coloured circle is one rainfall grid from your dataset.")
+            "Explore rainfall-grid locations within a Tamil Nadu-focused map view. Each coloured circle represents one dataset grid.")
     st.markdown(
-        '<div class="good-note"><b>How to read this map:</b> The background is an OpenStreetMap basemap. '
-        'The coloured circles are rainfall grid coordinates, not towns or district centres. '
-        'Circle colour represents historical wet-day frequency, not a live forecast.</div>',
+        '<div class="good-note"><b>How to read this map:</b> The view is focused on Tamil Nadu. '
+        'Blue marks the selected town reference point; yellow marks its selected nearest rainfall grid. '
+        'The remaining circles show dataset grid locations, coloured by historical wet-day frequency. '
+        'These are historical research locations, not live weather observations.</div>',
         unsafe_allow_html=True,
     )
 
+    amount_data, amount_error = get_amount_data()
     map_data = coords.copy()
     if amount_data is not None:
-        wet_stats = amount_data.assign(WET=amount_data["RAINFALL_MM"] > 0).groupby("GRID")["WET"].mean().mul(100).rename("Wet-day frequency (%)")
+        wet_stats = (
+            amount_data["RAINFALL_MM"].gt(0)
+            .groupby(amount_data["GRID"], observed=True)
+            .mean().mul(100).rename("Wet-day frequency (%)")
+        )
     else:
-        wet_stats = sequences.groupby("GRID")["RAIN_1"].mean().mul(100).rename("Rain occurrence (%)")
+        wet_stats = sequences.groupby("GRID", observed=True)["RAIN_1"].mean().mul(100).rename("Rain occurrence (%)")
+        if amount_error:
+            st.info(f"Rainfall-amount data could not be loaded; showing DBN occurrence instead. Details: {amount_error}")
     map_data = map_data.merge(wet_stats, on="GRID", how="left")
     color_column = wet_stats.name
 
-    town_frame = pd.DataFrame([
-        {"TOWN": name, "TOWN_LAT": value[0], "TOWN_LON": value[1]}
-        for name, value in TOWN_COORDINATES.items()
-    ])
+    # Keep town and grid widgets synchronized. A town change updates the
+    # grid widget's actual session-state value before Streamlit renders it.
+    def sync_map_grid_from_town():
+        town_name = st.session_state.get("map_town_search", "")
+        if town_name in TOWN_COORDINATES:
+            town_latitude, town_longitude = TOWN_COORDINATES[town_name]
+            st.session_state["map_grid_dropdown"] = nearest_grid(
+                town_latitude, town_longitude, coords
+            )
 
-    if "map_selected_grid" not in st.session_state:
-        st.session_state["map_selected_grid"] = all_grids[0]
+    if "map_town_search" not in st.session_state:
+        st.session_state["map_town_search"] = ""
+    map_grid_options = coords["GRID"].astype(str).tolist()
+    if "map_grid_dropdown" not in st.session_state or st.session_state["map_grid_dropdown"] not in map_grid_options:
+        st.session_state["map_grid_dropdown"] = map_grid_options[0]
 
-    chosen_town = st.selectbox("Find a town or city", [""] + list(TOWN_COORDINATES.keys()), key="map_town_search")
-    if chosen_town:
-        tlat, tlon = TOWN_COORDINATES[chosen_town]
-        st.session_state["map_selected_grid"] = nearest_grid(tlat, tlon, coords)
-
+    chosen_town = st.selectbox(
+        "Find a town or city",
+        [""] + list(TOWN_COORDINATES.keys()),
+        key="map_town_search",
+        on_change=sync_map_grid_from_town,
+        help="Selecting a town automatically updates the nearest available rainfall grid.",
+    )
     selected_map_grid = st.selectbox(
         "Selected rainfall grid",
-        all_grids,
-        index=all_grids.index(st.session_state["map_selected_grid"])
-        if st.session_state["map_selected_grid"] in all_grids else 0,
+        map_grid_options,
         key="map_grid_dropdown",
+        help="You can also choose a grid manually. The yellow marker shows this grid.",
     )
-    st.session_state["map_selected_grid"] = selected_map_grid
+
+    selected_point = map_data[map_data["GRID"] == selected_map_grid].iloc[0]
+    town_latitude = town_longitude = None
+    if chosen_town in TOWN_COORDINATES:
+        town_latitude, town_longitude = TOWN_COORDINATES[chosen_town]
 
     selected_point = map_data[map_data["GRID"] == selected_map_grid].iloc[0]
     hover_fields = {
@@ -587,7 +685,13 @@ elif page == "Interactive Grid Map":
         "LONGITUDE": ":.3f",
         color_column: ":.1f",
     }
+    # Geographic extent is based on the Tamil Nadu study region and includes
+    # a small margin so northern/southern/western/eastern grid points remain visible.
     map_center = {"lat": 10.8, "lon": 78.4}
+    tamil_nadu_bounds = {
+        "west": 75.9, "east": 80.7,
+        "south": 7.7, "north": 13.8,
+    }
 
     # Plotly renamed its Mapbox Express API to scatter_map. Use the
     # modern API when available, retain compatibility with older builds,
@@ -603,10 +707,18 @@ elif page == "Interactive Grid Map":
         fig.update_traces(marker={"size": 11, "opacity": 0.82})
         fig.add_trace(go.Scattermap(
             lat=[selected_point["LATITUDE"]], lon=[selected_point["LONGITUDE"]],
-            mode="markers", marker={"size": 20, "color": "#f59e0b"},
-            name="Selected grid", text=[f"Selected: {selected_map_grid}"],
+            mode="markers", marker={"size": 19, "color": "#f59e0b"},
+            name="Selected rainfall grid", text=[f"Rainfall grid: {selected_map_grid}"],
             hoverinfo="text",
         ))
+        if town_latitude is not None:
+            fig.add_trace(go.Scattermap(
+                lat=[town_latitude], lon=[town_longitude], mode="markers+text",
+                marker={"size": 15, "color": "#2563eb", "symbol": "circle"},
+                text=[chosen_town], textposition="top right", name="Selected town",
+                hovertemplate=f"Town: {chosen_town}<extra></extra>",
+            ))
+        fig.update_layout(map={"bounds": tamil_nadu_bounds, "center": map_center, "zoom": 6.4})
     elif hasattr(px, "scatter_mapbox") and hasattr(go, "Scattermapbox"):
         fig = px.scatter_mapbox(
             map_data, lat="LATITUDE", lon="LONGITUDE", color=color_column,
@@ -617,11 +729,21 @@ elif page == "Interactive Grid Map":
         fig.update_traces(marker={"size": 11, "opacity": 0.82})
         fig.add_trace(go.Scattermapbox(
             lat=[selected_point["LATITUDE"]], lon=[selected_point["LONGITUDE"]],
-            mode="markers", marker={"size": 20, "color": "#f59e0b"},
-            name="Selected grid", text=[f"Selected: {selected_map_grid}"],
+            mode="markers", marker={"size": 19, "color": "#f59e0b"},
+            name="Selected rainfall grid", text=[f"Rainfall grid: {selected_map_grid}"],
             hoverinfo="text",
         ))
-        fig.update_layout(mapbox_style="open-street-map", mapbox={"zoom": 6.0, "center": map_center})
+        if town_latitude is not None:
+            fig.add_trace(go.Scattermapbox(
+                lat=[town_latitude], lon=[town_longitude], mode="markers+text",
+                marker={"size": 15, "color": "#2563eb"}, text=[chosen_town],
+                textposition="top right", name="Selected town",
+                hovertemplate=f"Town: {chosen_town}<extra></extra>",
+            ))
+        fig.update_layout(
+            mapbox_style="open-street-map",
+            mapbox={"bounds": tamil_nadu_bounds, "zoom": 6.4, "center": map_center},
+        )
     else:
         # Compatibility fallback for older/minimal Plotly installations.
         fig = px.scatter_geo(
@@ -639,17 +761,24 @@ elif page == "Interactive Grid Map":
         fig.add_trace(go.Scattergeo(
             lat=[selected_point["LATITUDE"]], lon=[selected_point["LONGITUDE"]],
             mode="markers", marker={"size": 15, "color": "#f59e0b"},
-            name="Selected grid", text=[f"Selected: {selected_map_grid}"],
+            name="Selected rainfall grid", text=[f"Rainfall grid: {selected_map_grid}"],
             hoverinfo="text",
         ))
-        st.info("Your Plotly installation does not include the street-map API, so the grid is shown on a geographic map instead.")
+        if town_latitude is not None:
+            fig.add_trace(go.Scattergeo(
+                lat=[town_latitude], lon=[town_longitude], mode="markers+text",
+                marker={"size": 12, "color": "#2563eb"}, text=[chosen_town],
+                textposition="top right", name="Selected town",
+                hovertemplate=f"Town: {chosen_town}<extra></extra>",
+            ))
+        st.info("Your Plotly installation does not include the street-map API, so the grid is shown on a Tamil Nadu-focused geographic view instead.")
 
     fig.update_layout(
         margin={"l": 0, "r": 0, "t": 5, "b": 0},
         paper_bgcolor="rgba(0,0,0,0)",
         legend_title_text="",
     )
-    st.plotly_chart(fig, use_container_width=True, key="tn_rainfall_map")
+    st.plotly_chart(fig, width="stretch", key="tn_rainfall_map")
 
     map_row = map_data[map_data["GRID"] == selected_map_grid].iloc[0]
     m1, m2, m3 = st.columns(3)
@@ -657,14 +786,22 @@ elif page == "Interactive Grid Map":
     m2.metric("Latitude", f"{map_row['LATITUDE']:.3f}° N")
     m3.metric("Longitude", f"{map_row['LONGITUDE']:.3f}° E")
     st.metric(color_column, f"{map_row[color_column]:.2f}%")
-    st.caption("To inspect another grid, use the town search or selected-grid dropdown above. The town search selects the nearest available rainfall grid to the approximate town reference coordinate.")
+    if chosen_town in TOWN_COORDINATES:
+        st.caption(
+            f"{chosen_town} is shown at its approximate town reference coordinate (blue). "
+            f"{selected_map_grid} is the selected dataset grid (yellow). The grid is the nearest available point, "
+            "so it may not sit exactly on the town centre. Changing the town updates the grid automatically; "
+            "changing the grid manually moves only the yellow marker."
+        )
+    else:
+        st.caption("Choose a town to highlight its approximate location and automatically select the nearest available rainfall grid, or select a grid directly.")
 
     with st.expander("View all mapped grid locations"):
         st.dataframe(map_data.rename(columns={
             "GRID": "Grid ID",
             "LATITUDE": "Latitude",
             "LONGITUDE": "Longitude",
-        }).sort_values("Grid ID"), use_container_width=True, hide_index=True)
+        }).sort_values("Grid ID"), width="stretch", hide_index=True)
 
 # ----------------------------- Rainfall Explorer -----------------------------
 elif page == "Rainfall Explorer":
@@ -674,8 +811,9 @@ elif page == "Rainfall Explorer":
     lat, lon = grid_coordinates(selected_grid)
     st.caption(f"Grid {selected_grid} · {lat:.3f}° N, {lon:.3f}° E")
 
+    amount_data, amount_error = get_amount_data()
     if amount_data is not None:
-        series = amount_data[amount_data["GRID"].astype(str) == selected_grid].sort_values("DATE").copy()
+        series = amount_data.loc[amount_data["GRID"].astype(str) == selected_grid].sort_values("DATE").copy()
         if series.empty:
             st.warning("No rainfall amount records found for this grid. Showing occurrence history instead.")
         else:
@@ -692,7 +830,7 @@ elif page == "Rainfall Explorer":
             fig.update_traces(line_color="#0b8f8c", line_width=2)
             fig.update_layout(height=350, margin=dict(l=5, r=5, t=15, b=5),
                               paper_bgcolor="rgba(0,0,0,0)", plot_bgcolor="white")
-            st.plotly_chart(fig, use_container_width=True)
+            st.plotly_chart(fig, width="stretch")
 
             monthly = series.assign(MONTH=series["DATE"].dt.month).groupby("MONTH")["RAINFALL_MM"].mean().reindex(range(1, 13))
             monthly.index = ["Jan", "Feb", "Mar", "Apr", "May", "Jun", "Jul", "Aug", "Sep", "Oct", "Nov", "Dec"]
@@ -700,16 +838,17 @@ elif page == "Rainfall Explorer":
                 "Monthly Rainfall Pattern",
                 "Average rainfall (mm) across each calendar month, highlighting the seasonal distribution of rainfall.",
             )
-            st.bar_chart(monthly, use_container_width=True)
+            st.bar_chart(monthly, width="stretch")
     else:
-        st.info("Rainfall amount data is unavailable. The two rainfall-measurement charts require rainfall_data.csv or rainfall_prepared.csv. Historical DBN sequence records remain available below.")
+        detail = f" Details: {amount_error}" if amount_error else ""
+        st.info("Rainfall amount data is unavailable. The two rainfall-measurement charts require rainfall_data.csv or rainfall_prepared.csv. Historical DBN sequence records remain available below." + detail)
 
     occurrence = sequences[sequences["GRID"].astype(str) == selected_grid].copy()
     with st.expander("View prepared sequence records"):
         st.dataframe(
             occurrence[["DATE", "GRID", "CURRENT_RAIN_CATEGORY", "RECENT_TREND",
                         "SEASON", "NEXT_RAIN_CATEGORY"]],
-            use_container_width=True, hide_index=True,
+            width="stretch", hide_index=True,
         )
     csv_data = occurrence.to_csv(index=False).encode("utf-8")
     st.download_button("Download this grid's prepared records", csv_data,
@@ -720,34 +859,50 @@ elif page == "Rainfall Explorer":
 elif page == "Seasonal Analysis":
     section("Seasonal rainfall behaviour",
             "Compare rainy-day frequency across the four seasonal periods used during dataset preparation.")
-    season_frame = sequences.copy()
-    season_frame["SEASON_LABEL"] = season_frame["SEASON"].map(SEASON_LABELS)
-    summary = season_frame.groupby("SEASON_LABEL").agg(
-        **{
-            "Rain occurrence (%)": ("RAIN_1", lambda values: values.mean() * 100),
-            "Sequences": ("RAIN_1", "size"),
-        }
-    ).reindex(SEASON_ORDER)
-    fig = px.bar(summary.reset_index(), x="SEASON_LABEL", y="Rain occurrence (%)",
+    season_labels = sequences["SEASON"].map(SEASON_LABELS)
+    summary = sequences.groupby(
+        season_labels, observed=True
+    )["RAIN_1"].agg(["mean", "size"])
+    summary = summary.rename(
+        columns={"mean": "Rain occurrence (%)", "size": "Sequences"}
+    )
+    summary["Rain occurrence (%)"] *= 100
+    summary = summary.reindex(SEASON_ORDER)
+    seasonal_chart_data = summary.rename_axis("SEASON").reset_index()
+    fig = px.bar(seasonal_chart_data, x="SEASON", y="Rain occurrence (%)",
                  text_auto=".1f", color_discrete_sequence=["#0b8f8c"],
-                 labels={"SEASON_LABEL": "Season"})
+                 labels={"SEASON": "Season"})
     fig.update_layout(height=350, margin=dict(l=5, r=5, t=15, b=5),
                       paper_bgcolor="rgba(0,0,0,0)", plot_bgcolor="white")
-    st.plotly_chart(fig, use_container_width=True)
-    st.dataframe(summary.round(2), use_container_width=True)
-    yearly = season_frame.assign(YEAR=season_frame["DATE"].dt.year).pivot_table(
-        index="YEAR", columns="SEASON_LABEL", values="RAIN_1", aggfunc="mean"
-    ) * 100
+    st.plotly_chart(fig, width="stretch")
+    st.dataframe(summary.round(2), width="stretch")
+    yearly = sequences.groupby(
+        [sequences["DATE"].dt.year, season_labels], observed=True
+    )["RAIN_1"].mean().unstack() * 100
     yearly = yearly.reindex(columns=SEASON_ORDER)
     section("Seasonal occurrence over the years")
     st.line_chart(yearly)
+
+    amount_data, amount_error = get_amount_data()
     if amount_data is not None:
-        amount_season = amount_data.copy()
-        amount_season["SEASON"] = amount_season["DATE"].dt.month.map(season_for_month).map(SEASON_LABELS)
-        amount_summary = amount_season.groupby("SEASON")["RAINFALL_MM"].mean().reindex(SEASON_ORDER)
+        month_to_season = {
+            1: "Winter", 2: "Winter",
+            3: "Summer", 4: "Summer", 5: "Summer",
+            6: "Southwest Monsoon", 7: "Southwest Monsoon",
+            8: "Southwest Monsoon", 9: "Southwest Monsoon",
+            10: "Northeast Monsoon", 11: "Northeast Monsoon",
+            12: "Northeast Monsoon",
+        }
+        amount_seasons = amount_data["DATE"].dt.month.map(month_to_season).map(SEASON_LABELS)
+        amount_summary = (
+            amount_data["RAINFALL_MM"].groupby(amount_seasons, observed=True)
+            .mean().reindex(SEASON_ORDER)
+        )
         section("Average daily rainfall amount",
                 "Calculated from the rainfall measurement dataset, not from binary DBN probabilities.")
         st.bar_chart(amount_summary.rename("Mean rainfall (mm)"))
+    elif amount_error:
+        st.info(f"Rainfall-amount seasonal summary is unavailable. Details: {amount_error}")
 
 # ----------------------------- Model Evaluation -----------------------------
 elif page == "Model Evaluation":
@@ -778,13 +933,13 @@ elif page == "Model Evaluation":
             ],
         })
         section("DBN compared with majority baseline")
-        st.dataframe(comparison.round(4), use_container_width=True, hide_index=True)
+        st.dataframe(comparison.round(4), width="stretch", hide_index=True)
         fig = go.Figure()
         fig.add_trace(go.Bar(name="DBN", x=comparison["Metric"], y=comparison["DBN"], marker_color="#0b8f8c"))
         fig.add_trace(go.Bar(name="Majority baseline", x=comparison["Metric"], y=comparison["Majority baseline"], marker_color="#9aaabd"))
         fig.update_layout(barmode="group", height=350, margin=dict(l=5, r=5, t=20, b=5),
                           paper_bgcolor="rgba(0,0,0,0)", plot_bgcolor="white")
-        st.plotly_chart(fig, use_container_width=True)
+        st.plotly_chart(fig, width="stretch")
 
         class_rows = []
         for metric_name in ["class_precision", "class_recall", "class_f1"]:
@@ -804,7 +959,7 @@ elif page == "Model Evaluation":
             fig.update_layout(height=350, yaxis_range=[0, 1],
                               margin=dict(l=5, r=5, t=15, b=5),
                               paper_bgcolor="rgba(0,0,0,0)", plot_bgcolor="white")
-            st.plotly_chart(fig, use_container_width=True)
+            st.plotly_chart(fig, width="stretch")
 
         confusion = result.get("confusion_matrix")
         if confusion:
@@ -816,7 +971,7 @@ elif page == "Model Evaluation":
                 color_continuous_scale="Teal", aspect="auto",
             )
             fig.update_layout(height=360, margin=dict(l=5, r=5, t=20, b=5))
-            st.plotly_chart(fig, use_container_width=True)
+            st.plotly_chart(fig, width="stretch")
 
         st.caption(
             f"Training period ends: {metrics.get('training_period_end', 'Not recorded')} · "
@@ -906,8 +1061,8 @@ elif page == "Methodology":
         "rainfall_prepared.csv or rainfall_data.csv  (optional for rainfall amount charts)",
         language="text",
     )
-    if amount_error:
-        st.warning(f"Optional rainfall amount data could not be loaded: {amount_error}")
+    if amount_path is None:
+        st.caption("Optional rainfall-amount dataset was not found; DBN occurrence analysis remains available.")
 
 # ----------------------------- Footer -----------------------------
 st.markdown("---")
